@@ -465,6 +465,7 @@ pub mod helpers {
 mod tests {
     use super::*;
     use halo2_base::halo2_proofs::halo2curves::bls12_381::G1Affine;
+    use halo2_base::halo2_proofs::halo2curves::bn256::Fr;
     use halo2_base::utils::testing::base_test;
     use helpers::{compute_msg_hash, verify_bls_native};
 
@@ -534,7 +535,7 @@ mod tests {
                 let msghash_assigned = pairing_chip.load_private_g2_unchecked(ctx, msg_hash);
                 let assigned_pks = load_bk_set_pubkeys(ctx, range, &[pk], 104, 5);
                 let all_pub_sum = compute_all_pub_sum(ctx, range, &assigned_pks, 104, 5);
-                let actual_npk = ctx.load_witness(F::from(1u64));
+                let actual_npk = ctx.load_witness(Fr::from(1u64));
 
                 verify_bls_attestation_with_assigned_msghash(
                     pool,
@@ -580,7 +581,7 @@ mod tests {
                 let msghash_assigned = pairing_chip.load_private_g2_unchecked(ctx, bad_msg_hash);
                 let assigned_pks = load_bk_set_pubkeys(ctx, range, &[pk], 104, 5);
                 let all_pub_sum = compute_all_pub_sum(ctx, range, &assigned_pks, 104, 5);
-                let actual_npk = ctx.load_witness(F::from(1u64));
+                let actual_npk = ctx.load_witness(Fr::from(1u64));
 
                 verify_bls_attestation_with_assigned_msghash(
                     pool,
