@@ -8,10 +8,10 @@ use halo2_base::gates::{GateInstructions, RangeChip, RangeInstructions};
 use halo2_base::halo2_proofs::halo2curves::bls12_381::{G1Affine, G2Affine};
 use halo2_base::utils::BigPrimeField;
 use halo2_base::{AssignedValue, Context};
+use halo2_ecc::bigint::ProperCrtUint;
 use halo2_ecc::bls12_381::bls_signature::BlsSignatureChip;
 use halo2_ecc::bls12_381::pairing::PairingChip;
 use halo2_ecc::bls12_381::{Fp2Chip, FpChip, G2Point};
-use halo2_ecc::bigint::ProperCrtUint;
 use halo2_ecc::ecc::{check_is_on_curve, EcPoint, EccChip};
 
 // ---------------------------------------------------------------------------
@@ -70,8 +70,7 @@ pub fn compute_all_pub_sum<F: BigPrimeField>(
     for j in 1..assigned_pks.len() {
         // is_strict=true enforces x-coordinate inequality, preventing unsound
         // add_unequal results if two pubkeys coincide.
-        all_pub_sum =
-            g1_chip.add_unequal(ctx, all_pub_sum, assigned_pks[j].clone(), true);
+        all_pub_sum = g1_chip.add_unequal(ctx, all_pub_sum, assigned_pks[j].clone(), true);
     }
     all_pub_sum
 }
@@ -116,12 +115,53 @@ pub fn verify_bls_attestation_with_assigned_msghash<F: BigPrimeField>(
     all_pub_sum: EcPoint<F, ProperCrtUint<F>>,
     actual_num_pubkeys: AssignedValue<F>,
 ) {
+    let signers_data: Vec<(F, F)> = signers_data
+        .iter()
+        .map(|&(idx, count)| (F::from(idx as u64), F::from(count as u64)))
+        .collect();
+    verify_bls_attestation_with_assigned_msghash_raw(
+        pool,
+        range,
+        signature,
+        msghash_assigned,
+        assigned_pks,
+        &signers_data,
+        max_signers,
+        limb_bits,
+        num_limbs,
+        threshold_mode,
+        all_pub_sum,
+        actual_num_pubkeys,
+    );
+}
+
+/// Test/audit entry point accepting raw field witnesses for signer indices and counts.
+/// The production wrapper preserves the original u16-based interface and shares
+/// the same constraint implementation.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_bls_attestation_with_assigned_msghash_raw<F: BigPrimeField>(
+    pool: &mut SinglePhaseCoreManager<F>,
+    range: &RangeChip<F>,
+    signature: G2Affine,
+    msghash_assigned: G2Point<F>,
+    assigned_pks: &[EcPoint<F, ProperCrtUint<F>>],
+    signers_data: &[(F, F)],
+    max_signers: usize,
+    limb_bits: usize,
+    num_limbs: usize,
+    threshold_mode: ThresholdMode,
+    all_pub_sum: EcPoint<F, ProperCrtUint<F>>,
+    actual_num_pubkeys: AssignedValue<F>,
+) {
     let n_pubkeys = assigned_pks.len();
     let n_signers = signers_data.len();
     assert!(n_signers > 0, "must have at least one signer");
     assert!(n_signers <= max_signers, "n_signers exceeds max_signers");
     assert!(max_signers > 0, "max_signers must be positive");
-    assert!(n_pubkeys > 0, "must have at least one pubkey in assigned_pks");
+    assert!(
+        n_pubkeys > 0,
+        "must have at least one pubkey in assigned_pks"
+    );
 
     // Bit-width sufficient to represent max_signers and n_pubkeys values.
     let idx_bits = (usize::BITS - max_signers.leading_zeros()).max(1) as usize;
@@ -138,18 +178,18 @@ pub fn verify_bls_attestation_with_assigned_msghash<F: BigPrimeField>(
         let ctx = pool.main();
 
         // 1. Pad signers_data to max_signers slots (inactive slots get (0, 0)).
-        let padded: Vec<(u16, u16)> = {
+        let padded: Vec<(F, F)> = {
             let mut v = signers_data.to_vec();
-            v.resize(max_signers, (0, 0));
+            v.resize(max_signers, (F::ZERO, F::ZERO));
             v
         };
         let idx_cells: Vec<AssignedValue<F>> = padded
             .iter()
-            .map(|&(idx, _)| ctx.load_witness(F::from(idx as u64)))
+            .map(|&(idx, _)| ctx.load_witness(idx))
             .collect();
         let count_cells: Vec<AssignedValue<F>> = padded
             .iter()
-            .map(|&(_, count)| ctx.load_witness(F::from(count as u64)))
+            .map(|&(_, count)| ctx.load_witness(count))
             .collect();
 
         // 3. Load n_signers as a witness and constrain 1 <= n_signers <= max_signers.
@@ -219,8 +259,11 @@ pub fn verify_bls_attestation_with_assigned_msghash<F: BigPrimeField>(
 
         // 8. Active-slot constraints.
         for i in 0..max_signers {
-            // 7a. idx < actual_num_pubkeys (prevent referencing padding pubkeys).
-            // Dynamic bound: constrain (actual_num_pubkeys - 1 - idx) fits in idx_bits.
+            // 7a. 0 <= idx < actual_num_pubkeys. The lower-bound range check is
+            // essential: without it a field element representing -m satisfies the
+            // upper-bound check while idx_to_indicator selects no committed key.
+            // Inactive slots already have idx == 0, so both checks apply to all slots.
+            range.range_check(ctx, idx_cells[i], idx_bits);
             {
                 let diff = gate.sub(ctx, npk_minus_one, idx_cells[i]);
                 range.range_check(ctx, diff, idx_bits);
@@ -273,8 +316,7 @@ pub fn verify_bls_attestation_with_assigned_msghash<F: BigPrimeField>(
     //             = agg_pk + all_pub_sum
     //
     // max_bits=17: weight can be up to 65536 = 2^16, shifted up to 65537 < 2^17.
-    let msm_result =
-        g1_chip.variable_base_msm::<G1Affine>(pool, assigned_pks, shifted_scalars, 17);
+    let msm_result = g1_chip.variable_base_msm::<G1Affine>(pool, assigned_pks, shifted_scalars, 17);
 
     // -----------------------------------------------------------------------
     // Phase 3: subtract correction, load signature, pairing check
@@ -422,9 +464,10 @@ pub mod helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helpers::{compute_msg_hash, verify_bls_native};
     use halo2_base::halo2_proofs::halo2curves::bls12_381::G1Affine;
+    use halo2_base::halo2_proofs::halo2curves::bn256::Fr;
     use halo2_base::utils::testing::base_test;
+    use helpers::{compute_msg_hash, verify_bls_native};
 
     // ---------------------------------------------------------------------------
     // Off-circuit tests using sk=1 trick:
@@ -481,31 +524,34 @@ mod tests {
             "Off-circuit sanity check failed"
         );
 
-        base_test().k(19).lookup_bits(18).run_builder(|pool, range| {
-            let fp_chip = FpChip::<_>::new(range, 104, 5);
-            let pairing_chip = PairingChip::new(&fp_chip);
-            let ctx = pool.main();
+        base_test()
+            .k(19)
+            .lookup_bits(18)
+            .run_builder(|pool, range| {
+                let fp_chip = FpChip::<_>::new(range, 104, 5);
+                let pairing_chip = PairingChip::new(&fp_chip);
+                let ctx = pool.main();
 
-            let msghash_assigned = pairing_chip.load_private_g2_unchecked(ctx, msg_hash);
-            let assigned_pks = load_bk_set_pubkeys(ctx, range, &[pk], 104, 5);
-            let all_pub_sum = compute_all_pub_sum(ctx, range, &assigned_pks, 104, 5);
-            let actual_npk = ctx.load_witness(F::from(1u64));
+                let msghash_assigned = pairing_chip.load_private_g2_unchecked(ctx, msg_hash);
+                let assigned_pks = load_bk_set_pubkeys(ctx, range, &[pk], 104, 5);
+                let all_pub_sum = compute_all_pub_sum(ctx, range, &assigned_pks, 104, 5);
+                let actual_npk = ctx.load_witness(Fr::from(1u64));
 
-            verify_bls_attestation_with_assigned_msghash(
-                pool,
-                range,
-                signature,
-                msghash_assigned,
-                &assigned_pks,
-                signers_data,
-                max_signers,
-                104,
-                5,
-                ThresholdMode::Primary,
-                all_pub_sum,
-                actual_npk,
-            );
-        });
+                verify_bls_attestation_with_assigned_msghash(
+                    pool,
+                    range,
+                    signature,
+                    msghash_assigned,
+                    &assigned_pks,
+                    signers_data,
+                    max_signers,
+                    104,
+                    5,
+                    ThresholdMode::Primary,
+                    all_pub_sum,
+                    actual_npk,
+                );
+            });
         println!("In-circuit BLS (sk=1) MockProver passed!");
     }
 
@@ -524,30 +570,33 @@ mod tests {
         let signers_data: &[(u16, u16)] = &[(0, 1)];
         let max_signers = 1;
 
-        base_test().k(19).lookup_bits(18).run_builder(|pool, range| {
-            let fp_chip = FpChip::<_>::new(range, 104, 5);
-            let pairing_chip = PairingChip::new(&fp_chip);
-            let ctx = pool.main();
+        base_test()
+            .k(19)
+            .lookup_bits(18)
+            .run_builder(|pool, range| {
+                let fp_chip = FpChip::<_>::new(range, 104, 5);
+                let pairing_chip = PairingChip::new(&fp_chip);
+                let ctx = pool.main();
 
-            let msghash_assigned = pairing_chip.load_private_g2_unchecked(ctx, bad_msg_hash);
-            let assigned_pks = load_bk_set_pubkeys(ctx, range, &[pk], 104, 5);
-            let all_pub_sum = compute_all_pub_sum(ctx, range, &assigned_pks, 104, 5);
-            let actual_npk = ctx.load_witness(F::from(1u64));
+                let msghash_assigned = pairing_chip.load_private_g2_unchecked(ctx, bad_msg_hash);
+                let assigned_pks = load_bk_set_pubkeys(ctx, range, &[pk], 104, 5);
+                let all_pub_sum = compute_all_pub_sum(ctx, range, &assigned_pks, 104, 5);
+                let actual_npk = ctx.load_witness(Fr::from(1u64));
 
-            verify_bls_attestation_with_assigned_msghash(
-                pool,
-                range,
-                signature,
-                msghash_assigned,
-                &assigned_pks,
-                signers_data,
-                max_signers,
-                104,
-                5,
-                ThresholdMode::Primary,
-                all_pub_sum,
-                actual_npk,
-            );
-        });
+                verify_bls_attestation_with_assigned_msghash(
+                    pool,
+                    range,
+                    signature,
+                    msghash_assigned,
+                    &assigned_pks,
+                    signers_data,
+                    max_signers,
+                    104,
+                    5,
+                    ThresholdMode::Primary,
+                    all_pub_sum,
+                    actual_npk,
+                );
+            });
     }
 }
